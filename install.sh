@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # fl-studio-linux: installa FL Studio (ultima versione per Windows) su qualsiasi distribuzione
-# Linux x86_64, usando una build portatile di Wine recente. Non serve sudo.
+# Linux x86_64 (Arch, Fedora, Ubuntu/Debian, openSUSE...; GNOME, KDE, Hyprland...), usando una
+# build portatile di Wine recente. Non serve sudo (tranne, se le chiedi, per le dipendenze).
+#
+# FL Studio NON è incluso in questo repository: l'installer viene scaricato dal sito ufficiale
+# Image-Line, oppure lo scarichi tu da https://www.image-line.com/fl-studio/download
+# e lo passi con --installer.
 #
 # Uso: ./install.sh [opzioni]
 #   --installer FILE     usa questo installer di FL invece di scaricare l'ultimo da Image-Line
@@ -10,6 +15,7 @@
 #   --scale N            scala dell'interfaccia: 1, 1.25, 1.5, 2 ... (predefinito: rilevata in automatico)
 #   --reinstall          esegue di nuovo l'installer di FL anche se è già installato
 #   --no-desktop         non crea voce di menu, icona e gestore dei link flstudio://
+#   --install-deps       installa con sudo le librerie di sistema che servono a Wine
 #   -h, --help           mostra questo aiuto
 set -euo pipefail
 
@@ -31,6 +37,7 @@ WINE_FLAVOR="staging"
 SCALE="auto"
 REINSTALL=0
 DESKTOP=1
+INSTALL_DEPS=0
 
 c_info=$'\e[1;34m'; c_ok=$'\e[1;32m'; c_warn=$'\e[1;33m'; c_err=$'\e[1;31m'; c_off=$'\e[0m'
 [ -t 1 ] || { c_info=; c_ok=; c_warn=; c_err=; c_off=; }
@@ -49,6 +56,7 @@ while [ $# -gt 0 ]; do
     --scale)        SCALE="${2:?}"; shift 2 ;;
     --reinstall)    REINSTALL=1; shift ;;
     --no-desktop)   DESKTOP=0; shift ;;
+    --install-deps) INSTALL_DEPS=1; shift ;;
     -h|--help)      usage 0 ;;
     *)              warn "Opzione sconosciuta: $1"; usage 1 ;;
   esac
@@ -70,6 +78,47 @@ if [ "$(printf '%s\n' "11.21" "$WINE_VERSION" | sort -V | head -1)" != "11.21" ]
 fi
 if [ -z "${DISPLAY:-}" ]; then
   warn "DISPLAY non è impostato: FL Studio usa il driver X11 di Wine e su Wayland serve XWayland."
+fi
+
+# Distribuzione e desktop (solo per messaggi e dipendenze).
+DISTRO_ID=""; DISTRO_LIKE=""; DISTRO_NAME="Linux"
+if [ -r /etc/os-release ]; then
+  DISTRO_ID="$(. /etc/os-release; printf '%s' "${ID:-}")"
+  DISTRO_LIKE="$(. /etc/os-release; printf '%s' "${ID_LIKE:-}")"
+  DISTRO_NAME="$(. /etc/os-release; printf '%s' "${PRETTY_NAME:-Linux}")"
+fi
+DESKTOP_ENV="${XDG_CURRENT_DESKTOP:-sconosciuto}"
+SESSION_TYPE="${XDG_SESSION_TYPE:-sconosciuta}"
+case " $DISTRO_ID $DISTRO_LIKE " in
+  *" arch "*)                   DEPS_CMD="sudo pacman -S --needed wine" ;;
+  *" fedora "*|*" rhel "*)      DEPS_CMD="sudo dnf install wine" ;;
+  *" ubuntu "*|*" debian "*)    DEPS_CMD="sudo apt install wine" ;;
+  *" suse "*|*" opensuse"*)     DEPS_CMD="sudo zypper install wine" ;;
+  *)                            DEPS_CMD="" ;;
+esac
+ok "$DISTRO_NAME, desktop $DESKTOP_ENV ($SESSION_TYPE)"
+
+# Librerie di sistema usate da Wine (caricate a runtime, quindi wine --version non basta).
+# Il modo più semplice per averle tutte è installare il pacchetto Wine della distribuzione,
+# anche se per FL useremo la build portatile.
+LDCONFIG="$(command -v ldconfig || echo /sbin/ldconfig)"
+LIBS_CACHE="$("$LDCONFIG" -p 2>/dev/null || true)"   # letto una volta: "grep -q" in pipe + pipefail darebbe falsi negativi
+missing_libs=""
+for lib in libfreetype.so.6 libfontconfig.so.1 libgnutls.so.30 libX11.so.6 libXext.so.6 \
+           libXrender.so.1 libXrandr.so.2 libXi.so.6 libXcursor.so.1 libXcomposite.so.1 \
+           libvulkan.so.1 libGL.so.1 libEGL.so.1 libpulse.so.0 libasound.so.2; do
+  grep -q "[[:space:]]$lib[[:space:]]" <<<"$LIBS_CACHE" || missing_libs="$missing_libs $lib"
+done
+if [ -n "$missing_libs" ]; then
+  warn "Mancano librerie di sistema:$missing_libs"
+  if [ "$INSTALL_DEPS" -eq 1 ] && [ -n "$DEPS_CMD" ]; then
+    step "Installazione delle dipendenze: $DEPS_CMD"
+    $DEPS_CMD || die "Installazione delle dipendenze non riuscita."
+  elif [ -n "$DEPS_CMD" ]; then
+    die "Installale con:  $DEPS_CMD   (oppure rilancia con --install-deps)"
+  else
+    die "Installa il pacchetto 'wine' della tua distribuzione, poi rilancia lo script."
+  fi
 fi
 ok "sistema compatibile"
 
@@ -113,24 +162,47 @@ wineserver -w
 wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d x11 /f >/dev/null 2>&1
 
 # Scala HiDPI -> DPI di Wine (96 = 100%).
+# Il DPI va impostato solo se il compositor NON ingrandisce già le app X11:
+#  - Hyprland/Omarchy (force_zero_scaling): le app X11 non vengono scalate -> scala del monitor.
+#  - KDE Plasma: "Applicazioni legacy (X11): applicano da sole la scala" (predefinito) imposta Xft.dpi;
+#    con "scalate dal sistema" Xft.dpi resta 96 e KWin ingrandisce -> 1.
+#  - GNOME Wayland: Mutter ingrandisce le app X11 (Xft.dpi 96) -> 1; con la funzione sperimentale
+#    xwayland-native-scaling imposta Xft.dpi -> scala reale.
+#  - GNOME/KDE su X11: Xft.dpi.
 detect_scale() {
-  local s=""
-  if command -v hyprctl >/dev/null 2>&1; then
+  local s="" dpi=""
+  if command -v hyprctl >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
     s="$(hyprctl monitors 2>/dev/null | awk '/scale:/ {print $2}' | sort -g | tail -1)"
   fi
-  if [ -z "$s" ] && command -v gsettings >/dev/null 2>&1; then
+  if [ -z "$s" ] && command -v xrdb >/dev/null 2>&1; then
+    dpi="$(xrdb -query 2>/dev/null | awk -F':[[:space:]]*' '/^Xft\.dpi/ {print $2; exit}')"
+    [ -n "$dpi" ] && s="$(awk -v d="$dpi" 'BEGIN { printf "%g", d / 96 }')"
+  fi
+  if [ -z "$s" ] && command -v kscreen-doctor >/dev/null 2>&1 && [ "$SESSION_TYPE" != "wayland" ]; then
+    s="$(kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '/Scale:/ {print $2}' | sort -g | tail -1)"
+  fi
+  if [ -z "$s" ] && command -v gsettings >/dev/null 2>&1 && [ "$SESSION_TYPE" = "x11" ]; then
     s="$(gsettings get org.gnome.desktop.interface scaling-factor 2>/dev/null | awk '{print $NF}')"
     [ "$s" = "0" ] && s=""
   fi
-  [ -z "$s" ] && [ -n "${GDK_SCALE:-}" ] && s="$GDK_SCALE"
-  [ -z "$s" ] && [ -n "${QT_SCALE_FACTOR:-}" ] && s="$QT_SCALE_FACTOR"
   printf '%s\n' "${s:-1}"
 }
+SCALE_AUTO=0; [ "$SCALE" = "auto" ] && SCALE_AUTO=1
 [ "$SCALE" = "auto" ] && SCALE="$(detect_scale)"
 DPI="$(awk -v s="$SCALE" 'BEGIN { d = int(96 * s + 0.5); if (d < 96) d = 96; print d }')"
 wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$DPI" /f >/dev/null 2>&1
 wineserver -w
 ok "prefix pronto (scala $SCALE -> $DPI DPI)"
+if [ "$SCALE_AUTO" -eq 1 ]; then
+  case "$DESKTOP_ENV" in
+    *GNOME*)
+      [ "$SESSION_TYPE" = "wayland" ] && [ "$DPI" -eq 96 ] && \
+        warn "GNOME Wayland: se lo schermo è HiDPI, GNOME ingrandisce FL (un po' sfocato). Per un'interfaccia nitida vedi docs/DESKTOPS.md." ;;
+    *KDE*)
+      [ "$DPI" -eq 96 ] && \
+        warn "KDE: se FL appare troppo piccolo o sfocato su uno schermo HiDPI, vedi docs/DESKTOPS.md (oppure usa --scale)." ;;
+  esac
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Installazione di FL Studio
@@ -145,7 +217,7 @@ else
     INSTALLER="$CACHE_DIR/flstudio_win64_latest.exe"
     curl -fL --progress-bar -o "$INSTALLER" "$FL_URL" || die "Download dell'installer non riuscito."
   fi
-  [ -f "$INSTALLER" ] || die "Installer non trovato: $INSTALLER"
+  [ -f "$INSTALLER" ] || die "Installer non trovato: $INSTALLER (scaricalo da https://www.image-line.com/fl-studio/download)"
   head -c 2 "$INSTALLER" | grep -q MZ || die "$INSTALLER non è un eseguibile Windows."
   step "Installazione silenziosa di FL Studio (qualche minuto, ~2 GB)"
   # winemenubuilder resta attivo qui: genera le icone che usiamo per la voce di menu.
@@ -222,6 +294,8 @@ EOF
   command -v xdg-mime >/dev/null && xdg-mime default flstudio-url-handler.desktop x-scheme-handler/flstudio || true
   command -v update-desktop-database >/dev/null && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
   command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$ICONS_DIR" >/dev/null 2>&1 || true
+  # KDE Plasma: aggiorna la cache del menu.
+  for k in kbuildsycoca6 kbuildsycoca5; do command -v "$k" >/dev/null && { "$k" >/dev/null 2>&1 || true; break; }; done
   ok "voce di menu \"FL Studio\" creata"
 fi
 

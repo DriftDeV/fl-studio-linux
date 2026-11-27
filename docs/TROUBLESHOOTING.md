@@ -23,8 +23,8 @@ La build portatile usa le librerie della tua distribuzione. Il modo più semplic
 | Fedora | `sudo dnf install wine` |
 | openSUSE | `sudo zypper install wine` |
 
-Poi rilancia `./install.sh`. Per vedere quale libreria manca:
-`~/.local/share/fl-studio-linux/wine/*/bin/wine --version`.
+Poi rilancia `./install.sh`, oppure fai fare tutto allo script con `./install.sh --install-deps`.
+Lo script elenca le librerie mancanti nel messaggio `Mancano librerie di sistema: ...`.
 
 ## Pannello Browser/SOUNDS nero o lampeggiante
 1. Controlla che FL sia stato avviato con `flstudio`: `pgrep -fa msedgewebview2 | grep -c CalculateNativeWinOcclusion` deve dare più di 0.

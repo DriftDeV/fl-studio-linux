@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Esegue un programma Windows nel prefix di FL Studio, con lo stesso Wine.
+# Serve soprattutto per installare plugin VST:
+#   flstudio-wine ~/Downloads/Plugin_Setup.exe
+#   flstudio-wine msiexec /i ~/Downloads/plugin.msi
+#   flstudio-wine winecfg
+set -u
+# shellcheck source=../lib/env.sh
+. "${FLS_LIB:-$HOME/.local/share/fl-studio-linux/env.sh}"
+[ $# -eq 0 ] && { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+exec wine "$@"
